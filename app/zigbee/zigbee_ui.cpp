@@ -77,9 +77,10 @@ bool passes(const dect2::ZbDevice& d) {
 
 void receiveNote() {
     ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("Receive only: OnAir SDR never transmits, joins or answers a network. Encrypted payloads are read only with a network key you import yourself (Tools > Voice keys: protocol Zigbee, or Thread for Thread); "
-                        "without one only frames sent in the clear are shown in full: beacons, MAC commands, headers and the few unencrypted messages. Needs a fast radio "
-                        "(4 Msps or more, 2.4 GHz: not an RTL-SDR).");
+    ImGui::TextDisabled("Receive only: OnAir SDR never transmits, joins or answers a network. Encrypted payloads are read with a network key you import yourself (Tools > Voice keys: protocol Zigbee, or Thread for Thread), "
+                        "or with a key recovered from the air: when a device joins, OnAir reads the network key out of the Transport-Key command using the well-known trust-centre link key (ZigBeeAlliance09) and then decodes that "
+                        "network's traffic. Capture the join (re-pair the device) to get the key. Without a key only clear frames are shown in full: beacons, MAC commands, headers and unencrypted messages. Needs a fast radio "
+                        "(4 Msps or more, 2.4 GHz: not an RTL-SDR). Recovering and using keys stays off until you accept the first-use notice in the Voice keys window.");
     if (S.curThread)
         ImGui::TextDisabled("Thread: nearly all frames are AES-CCM encrypted at the link layer. For them the 802.15.4 header, the frame counter and the key index are shown "
                             "and the content (6LoWPAN, IPv6, MLE, CoAP) is marked encrypted until you import your own Thread network key (Tools > Voice keys). Beacons (network name, extended PAN ID), Joiner scans (MLE Discovery) and other "

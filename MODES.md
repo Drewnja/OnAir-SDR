@@ -312,7 +312,7 @@ Every mode in OnAir's mode list, grouped as in the app. Generated from `app/ui/m
 - **LR-FHSS** - LR-FHSS: long-range hopping LoRa uplinks, with hop pattern, DevAddr and frame counter
 - **Meshtastic** - Meshtastic: LoRa mesh network nodes and messages
 - **MeshCore** - MeshCore: LoRa mesh network nodes and messages
-- **Zigbee / 802.15.4** - Zigbee / 802.15.4: networks and devices from the headers every sniffer sees (receive only, no decryption; needs a fast 2.4 GHz radio)
+- **Zigbee / 802.15.4** - Zigbee / 802.15.4: networks and devices from the headers every sniffer sees; decrypts NWK traffic with a network key you import, or one recovered from a device join using the well-known trust-centre link key (ZigBeeAlliance09). Receive only; needs a fast 2.4 GHz radio
 - **WirelessHART** - WirelessHART: networks, devices and packet types from the link and network headers (payloads encrypted)
 - **Thread** - Thread: networks and devices from beacons and 802.15.4 headers, 6LoWPAN where sent in the clear (receive only, encrypted traffic is shown as encrypted; needs a fast 2.4 GHz radio)
 - **Wi-Fi HaLow (802.11ah)** - Wi-Fi HaLow / 802.11ah: the long-range sub-GHz networks around you from their beacons (receive only, no decryption)

@@ -5,6 +5,7 @@
 // type, security bit, PAN ID, short and extended addresses, sequence number, frame version), MAC commands, the Zigbee beacon payload, the
 // Zigbee NWK header and the APS header where the NWK payload is not encrypted, and the vendor of an extended address (a small OUI table).
 #pragma once
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -91,6 +92,8 @@ struct Frame {
     bool hasAps = false, apsSecured = false;
     int apsType = 0, apsDelivery = 0, apsDestEp = -1, apsSrcEp = -1, apsCounter = -1;
     int apsCluster = -1, apsProfile = -1;
+    int apsCommand = -1;              // APS command identifier (apsType == command), when the APS payload is in the clear
+    int apsAt = -1;                   // offset of the APS frame in the PSDU, for a clear (NWK-unsecured) data frame (used to recover a network key)
     int nwkAuxAt = -1;                // offset of the NWK auxiliary security header in the NWK frame
     bool decrypted = false;           // decrypted with a user-imported key
     bool encrypted = false;           // the payload is encrypted (MAC or NWK or APS security): shown as such, never decoded
@@ -101,6 +104,15 @@ struct Frame {
 Frame parse(const uint8_t* psdu, size_t n);
 // With a network key the user imported: decrypts the NWK payload of a secured frame and reads its APS header. True on a MIC match. See core/src/voicekeys/net_crypto.h.
 bool decryptNwk(const uint8_t* psdu, size_t n, Frame& f, const uint8_t key[16], std::vector<uint8_t>& plain);
+// The common command id for the APS command layer.
+const char* apsCommandName(int c);
+// Well-known Zigbee trust-centre link keys, tried to recover a network key from a join. The first is "ZigBeeAlliance09", the default of almost
+// all consumer Zigbee devices. Users can add more in the key store (a 16-byte Zigbee key is tried both as a network key and as a link key).
+const std::vector<std::array<uint8_t, 16>>& wellKnownLinkKeys();
+// Tries to recover a network key from an APS Transport-Key command (the frame a coordinator sends a device as it joins), with one trust-centre
+// link key. `aps`/`n` is the APS frame (its header first, FCS excluded). On a MIC match fills outNwkKey (16 bytes) and info and returns true.
+// The key-transport key is derived from linkKey with the Zigbee keyed hash; nothing is transmitted and no key is ever requested from a device.
+bool recoverNetworkKey(const uint8_t* aps, size_t n, const uint8_t linkKey[16], uint8_t outNwkKey[16], std::string& info);
 std::string addrText(uint64_t ext);          // "00:12:4B:00:01:02:03:04"
 std::string shortText(uint16_t a);           // "0x1A2B"
 const char* macCommandName(int c);

@@ -20,4 +20,11 @@ bool ccmStarDecrypt(const uint8_t key[16], const uint8_t nonce[13], const uint8_
 // The inverse (test signals).
 std::vector<uint8_t> ccmStarEncrypt(const uint8_t key[16], const uint8_t nonce[13], const uint8_t* aad, size_t aadLen, const uint8_t* plain, size_t n, int micLen);
 
+// AES-MMO (Matyas-Meyer-Oseas) hash of n bytes, the one-way hash Zigbee uses (spec B.6). n must be below 8191 bytes (the bit length is
+// written in the final two octets). Used to derive Zigbee key-transport / key-load keys and to hash install codes into a link key.
+void aesMmoHash(const uint8_t* data, size_t n, uint8_t out[16]);
+// The Zigbee specialised keyed hash Hash_Key(key, inputByte) (spec B.1.4): HMAC-style with AES-MMO, pads 0x36 / 0x5C. The key-transport key
+// (used to protect the network key in an APS Transport-Key command) is Hash_Key(linkKey, 0x00); the key-load key is Hash_Key(linkKey, 0x02).
+void zigbeeKeyedHash(const uint8_t key[16], uint8_t inputByte, uint8_t out[16]);
+
 } // namespace dect2::voicekeys

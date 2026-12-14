@@ -14,6 +14,7 @@
 #include "dect2/map/mesh_topology_feed.h"
 #include "dect2/dsp/gen_util.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -84,6 +85,7 @@ struct ZigbeeReceiver::Impl {
     int hp = 0;
     double step = 1;
     double outRate = kOut, cutoff = 1.3e6;   // demodulator rate and front-end cut-off: the O-QPSK values, or the BPSK ones
+    std::vector<std::array<uint8_t, 16>> harvestedKeys;   // network keys recovered from Transport-Key commands seen on the air (never logged as bytes)
     bool thread = false;                    // Thread mode: frames are read as Thread / 6LoWPAN
     std::function<void(const std::vector<uint8_t>&, float, double)> frameCb;   // every good frame (PSDU with FCS, level, signal time), set before feed()
     bool rawOnly = false;                   // with frameCb: no tables, only the counters (the WirelessHART mode reads the frames itself)
@@ -502,6 +504,24 @@ struct ZigbeeReceiver::Impl {
         d.packets++; d.rssi = rssi; d.lastSec = sigSec(); d.lastWall = wall; d.last = info;
     }
 
+    void addHarvested(const uint8_t k[16]) {
+        std::array<uint8_t, 16> a; std::memcpy(a.data(), k, 16);
+        for (const auto& e : harvestedKeys) if (e == a) return;
+        harvestedKeys.push_back(a);
+        if (log) { char b[96]; snprintf(b, sizeof b, "Zigbee: recovered a network key from a join (%zu now known)", harvestedKeys.size()); log(b); }
+    }
+
+    // A secured APS Transport-Key command: try the user's Zigbee keys and the well-known link keys as the trust-centre link key, keep the first that matches.
+    void tryRecoverKey(const uint8_t* aps, size_t n, zigbee::Frame& f) {
+        using namespace zigbee;
+        uint8_t nwk[16]; std::string info;
+        voicekeys::CallKeyInfo ki; ki.protocol = voicekeys::Protocol::Zigbee;
+        for (const auto& k : voicekeys::KeyStore::instance().candidates(ki))
+            if (k.key.size() == 16 && recoverNetworkKey(aps, n, k.key.data(), nwk, info)) { addHarvested(nwk); f.info = "join: " + info; return; }
+        for (const auto& lk : wellKnownLinkKeys())
+            if (recoverNetworkKey(aps, n, lk.data(), nwk, info)) { addHarvested(nwk); f.info = "join: " + info; return; }
+    }
+
     void accept(const std::vector<uint8_t>& psdu, float rssi, double sec) {
         using namespace zigbee;
         Frame f = parse(psdu.data(), psdu.size());
@@ -529,10 +549,22 @@ struct ZigbeeReceiver::Impl {
             f.hasNwk = f.hasAps = f.zbBeacon = false;
             if (!th.info.empty()) f.info = th.info;
         }
-        if (f.nwkSecured && f.encrypted) {
-            voicekeys::CallKeyInfo ki; ki.protocol = voicekeys::Protocol::Zigbee;
-            for (const auto& k : voicekeys::KeyStore::instance().candidates(ki))
-                if (k.key.size() == 16) { std::vector<uint8_t> plain; if (decryptNwk(psdu.data(), psdu.size(), f, k.key.data(), plain)) break; }
+        if (!thread && voicekeys::KeyStore::instance().legalAccepted()) {
+            // Recover the network key from a join: an APS Transport-Key command (NWK unsecured, APS secured) carries the key under the
+            // trust-centre link key. Try each well-known link key and each 16-byte Zigbee key the user imported; keep what matches.
+            if (f.hasAps && f.apsType == 1 && f.apsSecured && f.apsAt >= 0 && (size_t)f.apsAt + 2 <= psdu.size()) {
+                const uint8_t* aps = psdu.data() + f.apsAt;
+                const size_t an = psdu.size() - 2 - (size_t)f.apsAt;   // APS frame, FCS excluded
+                tryRecoverKey(aps, an, f);
+            }
+            // Decrypt a secured NWK frame with the user's keys, then any key recovered from a join.
+            if (f.nwkSecured && f.encrypted) {
+                voicekeys::CallKeyInfo ki; ki.protocol = voicekeys::Protocol::Zigbee;
+                bool done = false;
+                for (const auto& k : voicekeys::KeyStore::instance().candidates(ki))
+                    if (k.key.size() == 16) { std::vector<uint8_t> plain; if (decryptNwk(psdu.data(), psdu.size(), f, k.key.data(), plain)) { done = true; break; } }
+                if (!done) for (const auto& a : harvestedKeys) { std::vector<uint8_t> plain; if (decryptNwk(psdu.data(), psdu.size(), f, a.data(), plain)) break; }
+            }
         }
         const int ch = hintChannel();
         tel.blocksOk++;

@@ -16,6 +16,13 @@ Both use the same receive-only 802.15.4 receiver (core/src/zigbee). Nothing is s
 - Encrypted: almost all Thread traffic is AES-CCM at the link layer. Those frames show the 802.15.4 header, the frame counter and key index and are marked encrypted; the IPv6 / MLE / CoAP content is NOT readable without the network key. OnAir SDR does not decrypt it and does not ask for or recover keys.
 - Verified: byte-by-byte frame tests (tests/thread/test_thread_proto.cpp), synthetic O-QPSK loopback with +-100 kHz offset, chip clock error, 10 dB SNR, 4 / 5 Msps, Zigbee mode not calling Thread frames Thread. NOT verified: a real Thread network.
 
+## Zigbee NWK decryption and key recovery (added)
+- A Zigbee network key the user imports (Tools > Voice keys, protocol Zigbee) decrypts the NWK payload (AES-CCM*, spec 4.3) and the APS header beneath it. See `decryptNwk` in `core/src/zigbee/zigbee_proto.cpp`.
+- **Key recovery from a join.** When a device joins, the coordinator sends the network key in an APS Transport-Key command protected by the key-transport key (derived from the trust-centre link key with the Zigbee keyed hash, spec B.1.4 / B.6). OnAir tries the well-known `ZigBeeAlliance09` link key and every 16-byte Zigbee key the user imported, recovers the network key with `recoverNetworkKey`, keeps it in memory for the session and decrypts that network's traffic from then on. Capture the join (re-pair the device) to obtain the key. Nothing is transmitted and no key is requested from any device.
+- Gated behind the Voice-keys first-use notice (`KeyStore::legalAccepted`); the recovered key bytes are never written to the log.
+- Crypto helpers: `aesMmoHash`, `zigbeeKeyedHash` in `core/src/voicekeys/net_crypto.cpp` (the AES-MMO hash is known-answer tested; the Transport-Key path has an end-to-end test in `tests/zigbee/test_zigbee_proto.cpp`).
+
 ## Not done
-- A user-supplied Zigbee network key (AES-CCM* decryption of NWK / APS) and a Thread master key: not implemented.
+- APS-application-layer encryption with a link key (some clusters), the ZLL / Touchlink key exchange (inter-PAN, AES-ECB with the ZLL master key), and a Thread master key: not implemented.
+- Tested on synthetic frames and known-answer vectors only; a real over-the-air join has not been decoded yet (needs a user test).
 - Z-Wave is another worker's mode (feat37-modesB).

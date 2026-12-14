@@ -67,6 +67,20 @@ const char* nwkCommandName(int c) {
     }
 }
 
+const char* apsCommandName(int c) {
+    switch (c) {
+    case 0x05: return "Transport Key";
+    case 0x06: return "Update Device";
+    case 0x07: return "Remove Device";
+    case 0x08: return "Request Key";
+    case 0x09: return "Switch Key";
+    case 0x0E: return "Tunnel";
+    case 0x0F: return "Verify Key";
+    case 0x10: return "Confirm Key";
+    default: return "APS command";
+    }
+}
+
 const char* profileName(int p) {
     switch (p) {
     case 0x0000: return "ZDO";
@@ -198,7 +212,8 @@ void parseAps(Frame& f, const uint8_t* p, size_t n) {
         f.hasAps = true;
     } else if (f.apsType == 1) {   // command
         if (n < i + 1) return;
-        f.apsCounter = p[i];
+        f.apsCounter = p[i++];
+        if (!f.apsSecured && n > i) f.apsCommand = p[i];   // command id (encrypted, so not readable, when the APS layer is secured)
         f.hasAps = true;
     } else if (f.apsType == 2) {   // acknowledgement
         if (fc & 0x10) {   // ack format bit: an acknowledgement of an APS command carries only the counter
@@ -251,7 +266,7 @@ bool parseNwk(Frame& f, const uint8_t* p, size_t n) {
         f.nwkAuxAt = (int)i;
         return true;
     }
-    if (f.nwkType == 0) parseAps(f, p + i, n - i);
+    if (f.nwkType == 0) { f.apsAt = (int)(f.payloadAt + i); parseAps(f, p + i, n - i); }
     else if (f.nwkType == 1 && n > i) f.nwkCommand = p[i];
     return true;
 }
@@ -299,6 +314,54 @@ bool decryptNwk(const uint8_t* d, size_t total, Frame& f, const uint8_t key[16],
     if (f.hasAps) snprintf(b, sizeof b, "NWK decrypted, APS %s cluster 0x%04X, %zu bytes", profileName(f.apsProfile), (unsigned)f.apsCluster, plain.size());
     else snprintf(b, sizeof b, "NWK decrypted, %zu bytes", plain.size());
     f.info = b;
+    return true;
+}
+
+const std::vector<std::array<uint8_t, 16>>& wellKnownLinkKeys() {
+    static const std::vector<std::array<uint8_t, 16>> keys = {
+        // "ZigBeeAlliance09": the default trust-centre link key of ZHA and Zigbee 3.0 centralised networks (the ASCII of the string). Almost every
+        // consumer device (Philips Hue, IKEA, Aqara, SmartThings, ...) protects the Transport-Key command with it during a join.
+        {{0x5A, 0x69, 0x67, 0x42, 0x65, 0x65, 0x41, 0x6C, 0x6C, 0x69, 0x61, 0x6E, 0x63, 0x65, 0x30, 0x39}},
+    };
+    return keys;
+}
+
+bool recoverNetworkKey(const uint8_t* aps, size_t n, const uint8_t linkKey[16], uint8_t out[16], std::string& info) {
+    if (n < 2) return false;
+    const int fc = aps[0];
+    if ((fc & 3) != 1 || (fc & 0x20) == 0) return false;   // an APS command frame with APS security on
+    size_t i = 1;
+    i += 1;   // APS counter
+    if (n < i + 1) return false;
+    const size_t auxAt = i;
+    const uint8_t rawSc = aps[i++];
+    const int keyId = (rawSc >> 3) & 3;
+    const bool extNonce = (rawSc >> 5) & 1;
+    if (keyId != 2) return false;   // the network key is carried under the key-transport key (key id 2)
+    if (n < i + 4) return false;
+    uint8_t fcnt[4]; std::memcpy(fcnt, aps + i, 4); i += 4;
+    if (!extNonce || n < i + 8) return false;   // the source EUI-64 must be in the header (nothing else tells us the sender's long address)
+    uint8_t srcEui[8]; std::memcpy(srcEui, aps + i, 8); i += 8;
+    if (n < i + 4) return false;   // at least the 4-byte MIC
+    uint8_t ktk[16];
+    voicekeys::zigbeeKeyedHash(linkKey, 0x00, ktk);   // key-transport key = Hash_Key(link key, 0x00)
+    const uint8_t sc = (uint8_t)((rawSc & ~7) | 5);   // the on-air security level is 0; CCM* uses level 5
+    uint8_t nonce[13];
+    std::memcpy(nonce, srcEui, 8);
+    std::memcpy(nonce + 8, fcnt, 4);
+    nonce[12] = sc;
+    std::vector<uint8_t> aad(aps, aps + i);
+    aad[auxAt] = sc;
+    std::vector<uint8_t> plain;
+    if (!voicekeys::ccmStarDecrypt(ktk, nonce, aad.data(), aad.size(), aps + i, n - i - 4, 4, plain)) return false;
+    // Transport-Key command: command id (0x05), key type, then for a network key: key (16), sequence number (1), dest (8), source (8).
+    if (plain.size() < 2 + 16 || plain[0] != 0x05) return false;
+    const int keyType = plain[1];
+    if (keyType != 0x01 && keyType != 0x05) return false;   // standard (0x01) or high-security (0x05) network key
+    std::memcpy(out, plain.data() + 2, 16);
+    const int seq = plain.size() >= 2 + 16 + 1 ? plain[2 + 16] : -1;
+    char b[96]; snprintf(b, sizeof b, "network key recovered from a join (key sequence %d)", seq);
+    info = b;
     return true;
 }
 
@@ -422,6 +485,9 @@ Frame parse(const uint8_t* d, size_t total) {
                 snprintf(b, sizeof b, "Zigbee NWK %s 0x%04X > 0x%04X, radius %d, seq %d, payload encrypted (network key)", f.nwkType == 1 ? "command" : "data", f.nwkSrc, f.nwkDest, f.nwkRadius, f.nwkSeq);
             } else if (f.nwkType == 1) {
                 snprintf(b, sizeof b, "Zigbee NWK %s 0x%04X > 0x%04X, radius %d", nwkCommandName(f.nwkCommand), f.nwkSrc, f.nwkDest, f.nwkRadius);
+            } else if (f.hasAps && f.apsType == 1) {
+                if (f.apsSecured) snprintf(b, sizeof b, "Zigbee 0x%04X > 0x%04X, APS command encrypted (key-transport)", f.nwkSrc, f.nwkDest);
+                else snprintf(b, sizeof b, "Zigbee 0x%04X > 0x%04X, APS %s", f.nwkSrc, f.nwkDest, apsCommandName(f.apsCommand));
             } else if (f.hasAps && f.apsType == 0) {
                 const char* cn = clusterName(f.apsCluster, f.apsProfile);
                 const char* pn = profileName(f.apsProfile);

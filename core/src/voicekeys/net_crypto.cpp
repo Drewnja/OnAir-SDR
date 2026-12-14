@@ -99,6 +99,36 @@ bool ccmStarDecrypt(const uint8_t key[16], const uint8_t nonce[13], const uint8_
     return true;
 }
 
+void aesMmoHash(const uint8_t* data, size_t n, uint8_t out[16]) {
+    // Matyas-Meyer-Oseas with AES-128 (Zigbee spec B.6): the chaining value is the AES key, Hash_i = AES(Hash_{i-1}, M_i) XOR M_i, Hash_0 = 0.
+    // Padding: append 0x80, zero-fill so the message ends two octets before a block boundary, then the bit length as a 16-bit big-endian value.
+    uint8_t h[16] = {};
+    std::vector<uint8_t> m(data, data + n);
+    const uint64_t bits = (uint64_t)n * 8;
+    m.push_back(0x80);
+    while (m.size() % 16 != 14) m.push_back(0x00);
+    m.push_back((uint8_t)(bits >> 8));
+    m.push_back((uint8_t)(bits & 0xFF));
+    for (size_t i = 0; i < m.size(); i += 16) {
+        iptv::Aes128 a(h);   // key = the running hash
+        uint8_t c[16];
+        a.encryptBlock(m.data() + i, c);
+        for (int k = 0; k < 16; k++) h[k] = (uint8_t)(c[k] ^ m[i + (size_t)k]);
+    }
+    std::memcpy(out, h, 16);
+}
+
+void zigbeeKeyedHash(const uint8_t key[16], uint8_t inputByte, uint8_t out[16]) {
+    uint8_t inner[16], buf[17];
+    for (int i = 0; i < 16; i++) buf[i] = (uint8_t)(key[i] ^ 0x36);
+    buf[16] = inputByte;
+    aesMmoHash(buf, 17, inner);
+    uint8_t buf2[32];
+    for (int i = 0; i < 16; i++) buf2[i] = (uint8_t)(key[i] ^ 0x5C);
+    std::memcpy(buf2 + 16, inner, 16);
+    aesMmoHash(buf2, 32, out);
+}
+
 std::vector<uint8_t> ccmStarEncrypt(const uint8_t key[16], const uint8_t nonce[13], const uint8_t* aad, size_t aadLen, const uint8_t* plain, size_t n, int micLen) {
     iptv::Aes128 a(key);
     std::vector<uint8_t> out(n + (size_t)micLen);

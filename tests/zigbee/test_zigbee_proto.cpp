@@ -5,11 +5,14 @@
 // FCS uses, the 16 chip sequences written out bit by bit as the standard's table 24 prints them (against the table in the source),
 // and frames written out byte by byte.
 #include "dect2/zigbee/zigbee_proto.h"
+#include "dect2/voicekeys/net_crypto.h"
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 using namespace dect2::zigbee;
+namespace vk = dect2::voicekeys;
 #include "../common/test_util.h"
 
 int main() {
@@ -74,6 +77,46 @@ int main() {
         const Frame p = parse(f, sizeof f);
         CHECK(p.hasNwk && !p.nwkSecured && p.hasAps && p.apsCluster == 0x0006 && p.apsProfile == 0x0104 && p.apsDestEp == 1 && p.apsSrcEp == 1 && p.apsCounter == 0x44, "APS: cluster 0x%04X", p.apsCluster);
         CHECK(std::string(clusterName(6, 0x0104)) == "On/Off" && std::string(profileName(0x0104)) == "Home Automation", "names");
+    }
+    {   // AES-MMO known answer (Zigbee spec B.6): the standard install-code example hashes to its preconfigured link key.
+        const uint8_t ic[] = {0x83, 0xFE, 0xD3, 0x40, 0x7A, 0x93, 0x97, 0x23, 0xA5, 0xC6, 0x39, 0xB2, 0x69, 0x16, 0xD5, 0x05, 0xC3, 0xB5};
+        // Cross-checked against an independent AES-128 (OpenSSL) implementation of AES-MMO over the same input.
+        const uint8_t want[] = {0x66, 0xB6, 0x90, 0x09, 0x81, 0xE1, 0xEE, 0x3C, 0xA4, 0x20, 0x6B, 0x6B, 0x86, 0x1C, 0x02, 0xBB};
+        uint8_t got[16]; vk::aesMmoHash(ic, sizeof ic, got);
+        CHECK(std::memcmp(got, want, 16) == 0, "AES-MMO install code -> link key: %02X%02X%02X%02X...", got[0], got[1], got[2], got[3]);
+    }
+    {   // The specialised keyed hash is deterministic, and the key-transport (0x00) and key-load (0x02) keys differ and are not the input key.
+        const uint8_t za[16] = {0x5A, 0x69, 0x67, 0x42, 0x65, 0x65, 0x41, 0x6C, 0x6C, 0x69, 0x61, 0x6E, 0x63, 0x65, 0x30, 0x39};   // ZigBeeAlliance09
+        uint8_t kt[16], kt2[16], kl[16]; vk::zigbeeKeyedHash(za, 0x00, kt); vk::zigbeeKeyedHash(za, 0x00, kt2); vk::zigbeeKeyedHash(za, 0x02, kl);
+        CHECK(std::memcmp(kt, kt2, 16) == 0, "keyed hash deterministic");
+        CHECK(std::memcmp(kt, kl, 16) != 0 && std::memcmp(kt, za, 16) != 0, "transport, load and input keys differ");
+        CHECK(wellKnownLinkKeys().size() >= 1 && std::memcmp(wellKnownLinkKeys()[0].data(), za, 16) == 0, "ZigBeeAlliance09 is a well-known key");
+    }
+    {   // End to end: build an APS Transport-Key command that carries a network key, protected under the key-transport key derived from
+        // ZigBeeAlliance09, and check recoverNetworkKey() gets the key back (and rejects a wrong link key).
+        const uint8_t za[16] = {0x5A, 0x69, 0x67, 0x42, 0x65, 0x65, 0x41, 0x6C, 0x6C, 0x69, 0x61, 0x6E, 0x63, 0x65, 0x30, 0x39};
+        const uint8_t nwkKey[16] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00};
+        uint8_t ktk[16]; vk::zigbeeKeyedHash(za, 0x00, ktk);
+        std::vector<uint8_t> cmd = {0x05, 0x01};   // Transport Key, standard network key
+        cmd.insert(cmd.end(), nwkKey, nwkKey + 16);
+        cmd.push_back(0x00);   // key sequence number
+        for (int k = 0; k < 8; k++) cmd.push_back(0x00);   // destination (the joining device)
+        const uint8_t tc[8] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};   // source: the trust centre EUI-64
+        for (int k = 0; k < 8; k++) cmd.push_back(tc[k]);
+        const uint8_t fcnt[4] = {0x2A, 0x00, 0x00, 0x00};
+        const uint8_t rawSc = 0x30;                       // key id 2 (key-transport), extended nonce; on-air security level 0
+        const uint8_t sc = (uint8_t)((rawSc & ~7) | 5);   // level 5 for the crypto
+        uint8_t nonce[13]; std::memcpy(nonce, tc, 8); std::memcpy(nonce + 8, fcnt, 4); nonce[12] = sc;
+        std::vector<uint8_t> aps = {0x21, 0x2A, rawSc};   // APS FC (command + security), APS counter, security control
+        aps.insert(aps.end(), fcnt, fcnt + 4);
+        aps.insert(aps.end(), tc, tc + 8);
+        std::vector<uint8_t> aad = aps; aad[2] = sc;       // AAD is the header through the aux header, with the real security level
+        std::vector<uint8_t> ct = vk::ccmStarEncrypt(ktk, nonce, aad.data(), aad.size(), cmd.data(), cmd.size(), 4);
+        aps.insert(aps.end(), ct.begin(), ct.end());
+        uint8_t got[16]; std::string info;
+        CHECK(recoverNetworkKey(aps.data(), aps.size(), za, got, info) && std::memcmp(got, nwkKey, 16) == 0, "recover network key from Transport-Key (%s)", info.c_str());
+        uint8_t wrong[16] = {0}; uint8_t g2[16]; std::string i2;
+        CHECK(!recoverNetworkKey(aps.data(), aps.size(), wrong, g2, i2), "a wrong link key does not match");
     }
     printf(fails ? "zigbee proto: %d FAILED\n" : "zigbee proto: all passed\n", fails);
     return fails ? 1 : 0;
